@@ -1,7 +1,9 @@
 """unittest tests that do not require a live Drupal."""
 
 import argparse
+import ast
 import contextlib
+import csv
 import io
 import sys
 import os
@@ -2549,6 +2551,240 @@ class TestCheckInputMediaTypeCheck(unittest.TestCase):
         for filename in os.listdir(self.input_dir):
             os.remove(os.path.join(self.input_dir, filename))
         os.rmdir(self.input_dir)
+
+
+def load_update_media_function():
+    """Loads update_media() from the workbench script without running the script.
+
+    The script runs a task as soon as it is executed, so this compiles only its
+    imports and function definitions.
+    """
+    script_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workbench"
+    )
+    with open(script_path) as script_file:
+        tree = ast.parse(script_file.read(), script_path)
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef))
+    ]
+    namespace = {"__name__": "workbench_script"}
+    exec(compile(tree, script_path, "exec"), namespace)
+    return namespace
+
+
+class TestUpdateMediaTrackFiles(unittest.TestCase):
+    """update_media uploads the files named in a media track column (e.g. field_track)
+    to the media type's track field and attaches them in the PATCH request (#1110).
+    """
+
+    existing_track = {
+        "target_id": 410,
+        "label": "Old captions",
+        "kind": "captions",
+        "srclang": "en",
+    }
+
+    def setUp(self):
+        self.input_dir = tempfile.mkdtemp()
+        with open(os.path.join(self.input_dir, "captions.vtt"), "w") as vtt_file:
+            vtt_file.write("WEBVTT\n")
+        self.uploads = []
+        self.deletes = []
+        self.patches = []
+        self.track_cardinality = -1
+
+    def tearDown(self):
+        for filename in os.listdir(self.input_dir):
+            os.remove(os.path.join(self.input_dir, filename))
+        os.rmdir(self.input_dir)
+
+    def get_config(self, extra_config=""):
+        config_file_name = os.path.join(self.input_dir, "update_media.yml")
+        with open(config_file_name, "w") as config_file:
+            config_file.write(
+                "task: update_media\nhost: https://example.com\nusername: user\n"
+                + f"password: secret\ninput_dir: {self.input_dir}\n"
+                + "input_csv: input.csv\nmedia_type: video\n"
+                + "standalone_media_url: true\n"
+                + extra_config
+            )
+        args = argparse.Namespace(
+            config=config_file_name, check=False, get_csv_template=False
+        )
+        with mock.patch(
+            "WorkbenchConfig.requests.sessions.Session.request",
+            side_effect=mocked_requests_get,
+        ):
+            config = WorkbenchConfig(args).get_config()
+        return config, args
+
+    def response(self, status_code, body=None):
+        response = mock.Mock(status_code=status_code, text=json.dumps(body))
+        response.json.return_value = body
+        return response
+
+    def fake_issue_request(
+        self, config, method, path, headers=None, json_data=None, data=None, query=None
+    ):
+        """Stands in for a Drupal site with one video media (ID 252), attached to
+        node 81, that already has a track file (file ID 410). The video media type
+        accepts uploads of .vtt files only in its track field."""
+        if method == "GET" and path.endswith("/media/252?_format=json"):
+            return self.response(
+                200,
+                {
+                    "bundle": [{"target_id": "video"}],
+                    "field_media_of": [{"target_id": 81}],
+                    "field_track": [self.existing_track],
+                },
+            )
+        if method == "GET" and path.endswith("/entity/media_type/video?_format=json"):
+            return self.response(200, {"new_revision": False})
+        if method == "POST" and path.startswith("/file/upload/media/video/"):
+            self.uploads.append(path)
+            if path.startswith("/file/upload/media/video/field_track?"):
+                return self.response(201, {"fid": [{"value": 500}]})
+            return self.response(422, {"message": "Only mp4 avi mov are allowed."})
+        if method == "DELETE" and "/entity/file/" in path:
+            self.deletes.append(path)
+            return self.response(204)
+        if method == "PATCH" and path.endswith("/media/252?_format=json"):
+            self.patches.append(json_data)
+            return self.response(200, json_data)
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    def run_update_media(self, csv_data, extra_config="", create_file=None):
+        config, args = self.get_config(extra_config)
+        workbench = load_update_media_function()
+        workbench["config"] = config
+        workbench["args"] = args
+        workbench["issue_request"] = self.fake_issue_request
+        workbench["get_csv_data"] = lambda config: csv.DictReader(io.StringIO(csv_data))
+        workbench["ping_media"] = (
+            lambda config, mid, method="HEAD", return_json=False: (
+                json.dumps({"field_track": [self.existing_track]})
+                if method == "GET"
+                else True
+            )
+        )
+        workbench["get_field_definitions"] = lambda config, entity_type, bundle: {
+            "field_track": {
+                "field_type": "media_track",
+                "cardinality": self.track_cardinality,
+            }
+        }
+        if create_file is not None:
+            workbench["create_file"] = create_file
+        with (
+            mock.patch("workbench_utils.issue_request", self.fake_issue_request),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            workbench["update_media"]()
+
+    def test_replace_track_file(self):
+        self.run_update_media(
+            "media_id,field_track\n252,Captions:captions:en:captions.vtt\n"
+        )
+        self.assertEqual(
+            self.uploads, ["/file/upload/media/video/field_track?_format=json"]
+        )
+        self.assertEqual(
+            self.deletes, ["https://example.com/entity/file/410?_format=json"]
+        )
+        self.assertEqual(len(self.patches), 1)
+        self.assertEqual(
+            self.patches[0]["field_track"],
+            [
+                {
+                    "target_id": 500,
+                    "target_type": "file",
+                    "label": "Captions",
+                    "kind": "captions",
+                    "srclang": "en",
+                }
+            ],
+        )
+
+    def test_track_field_keeps_uploaded_file_ids(self):
+        """With the upload already directed at the track field, the PATCH request must
+        still carry the uploaded file's ID, or Drupal empties the field."""
+        self.run_update_media(
+            "media_id,field_track\n252,Captions:captions:en:captions.vtt\n",
+            extra_config="media_file_fields:\n  - video: field_track\n",
+        )
+        self.assertEqual(len(self.patches), 1)
+        self.assertEqual(self.patches[0]["field_track"][0]["target_id"], 500)
+
+    def test_track_file_with_windows_path(self):
+        create_file = mock.Mock(return_value=500)
+        self.run_update_media(
+            "media_id,field_track\n252,Captions:captions:en:C:\\tracks\\captions.vtt\n",
+            create_file=create_file,
+        )
+        self.assertEqual(create_file.call_args.args[1], "C:\\tracks\\captions.vtt")
+        self.assertEqual(self.patches[0]["field_track"][0]["target_id"], 500)
+
+    def test_track_file_for_media_type_without_track_field(self):
+        config, args = self.get_config()
+        # update_media() uses the media_id column as the ID field.
+        config["id_field"] = "media_id"
+        csv_record = collections.OrderedDict({"media_id": "252"})
+        with mock.patch("workbench_utils.issue_request", self.fake_issue_request):
+            res = workbench_utils.create_file(
+                config,
+                "captions.vtt",
+                "field_track",
+                csv_record,
+                "81",
+                track_media_type="image",
+            )
+        self.assertFalse(res)
+        self.assertEqual(self.uploads, [])
+
+    def test_delete_mode_clears_track_field(self):
+        self.run_update_media(
+            "media_id,field_track\n252,\n", extra_config="update_mode: delete\n"
+        )
+        self.assertEqual(self.uploads, [])
+        self.assertEqual(self.patches[0]["field_track"], [])
+
+    def test_delete_mode_clears_track_field_with_a_value_in_the_csv(self):
+        """In "delete" mode the CSV value doesn't matter: the field is cleared."""
+        self.run_update_media(
+            "media_id,field_track\n252,Captions:captions:en:captions.vtt\n",
+            extra_config="update_mode: delete\n",
+        )
+        self.assertEqual(self.patches[0]["field_track"], [])
+
+    def test_more_track_files_than_the_field_allows(self):
+        """Extra track files are dropped, with a warning, as for other fields, so
+        Drupal doesn't refuse the update after the old track file is deleted."""
+        self.track_cardinality = 1
+        with open(os.path.join(self.input_dir, "subtitles.vtt"), "w") as vtt_file:
+            vtt_file.write("WEBVTT\n")
+        with self.assertLogs(level="WARNING") as logs:
+            self.run_update_media(
+                "media_id,field_track\n252,Captions:captions:en:captions.vtt"
+                + "|Sous-titres:subtitles:fr:subtitles.vtt\n"
+            )
+        self.assertEqual(
+            self.uploads, ["/file/upload/media/video/field_track?_format=json"]
+        )
+        self.assertEqual(len(self.patches[0]["field_track"]), 1)
+        self.assertEqual(self.patches[0]["field_track"][0]["srclang"], "en")
+        self.assertIn("maximum number of allowed values (1)", logs.output[0])
+
+    def test_successful_update_is_logged(self):
+        """A media that Drupal updated is recorded in the log, not only printed."""
+        with self.assertLogs(level="INFO") as logs:
+            self.run_update_media(
+                "media_id,field_track\n252,Captions:captions:en:captions.vtt\n"
+            )
+        self.assertIn(
+            "INFO:root:Media https://example.com/media/252 updated.", logs.output
+        )
 
 
 if __name__ == "__main__":

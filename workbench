@@ -1773,10 +1773,12 @@ def update_media() -> None:
                     pbar(row_position)
                 continue
 
-        # Update track file.
+        # Update track file. In "delete" mode the track field is cleared below, along
+        # with the other fields, so no new track files are uploaded.
         invalid_track_file = False
         if (
-            media_type in config["media_track_file_fields"]
+            config["update_mode"] != "delete"
+            and media_type in config["media_track_file_fields"]
             and config["media_track_file_fields"][media_type] in row
             and row[config["media_track_file_fields"][media_type]] != ""
         ):
@@ -1800,6 +1802,18 @@ def update_media() -> None:
             track_files = row[config["media_track_file_fields"][media_type]].split(
                 config["subdelimiter"]
             )
+            # As with other fields, keep only as many track files as the field allows.
+            # Drupal would refuse the update otherwise, after the old track files have
+            # been deleted.
+            track_field_name = config["media_track_file_fields"][media_type]
+            track_cardinality = int(
+                field_definitions.get(track_field_name, {}).get("cardinality", -1)
+            )
+            if -1 < track_cardinality < len(track_files):
+                log_field_cardinality_violation(
+                    track_field_name, media_id, str(track_cardinality)
+                )
+                track_files = track_files[:track_cardinality]
             # Now make a dictionary with four lists, one for each of the four fields in the track file field corresponding to every track file.
             track_files_info = {
                 "track_labels": [],
@@ -1822,7 +1836,7 @@ def update_media() -> None:
                     track_type,
                     track_language,
                     track_filepath,
-                ) = track_file.split(":")
+                ) = track_file.split(":", 3)
                 track_files_info["track_labels"].append(track_label)
                 track_files_info["track_types"].append(track_type)
                 track_files_info["track_languages"].append(track_language)
@@ -1833,6 +1847,7 @@ def update_media() -> None:
                     config["media_track_file_fields"][media_type],
                     row,
                     node_id,
+                    track_media_type=media_type,
                 )
                 if not file_id:
                     logging.error(
@@ -2004,6 +2019,16 @@ def update_media() -> None:
                 if config["update_mode"] != "delete":
                     continue
 
+            # The track file field was already built above, with the uploaded files' IDs.
+            # Building it again here would replace those values with ones that have no
+            # file ID, which Drupal saves as an empty field.
+            if (
+                media_type in config["media_track_file_fields"]
+                and custom_field == config["media_track_file_fields"][media_type]
+                and custom_field in patch_request_json
+            ):
+                continue
+
             if custom_field not in reserved_fields:
                 # Assemble Drupal field structures from CSV data. If new field types are added to
                 # workbench_fields.py, they need to be registered in the following if/elif/else block.
@@ -2112,6 +2137,7 @@ def update_media() -> None:
                 + media_id
                 + " updated successfully."
             )
+            logging.info("Media %s updated.", config["host"] + "/media/" + media_id)
             row_count += 1
             if config["progress_bar"] is True:
                 row_position = get_percentage(row_count, num_csv_records)

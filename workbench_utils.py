@@ -5295,6 +5295,7 @@ def create_file(
     file_fieldname: str,
     node_csv_row: OrderedDict,
     node_id: str,
+    track_media_type: str = None,
 ) -> Union[int, bool, None]:
     """Creates a file in Drupal, which is then referenced by the accompanying media.
     Parameters
@@ -5311,6 +5312,10 @@ def create_file(
          E.g., OrderedDict([('file', 'IMG_5083.JPG'), ('id', '05'), ('title', 'Alcatraz Island').
      node_id: string
          The nid of the parent media's parent node.
+     track_media_type: string
+         Set when the file is a media track (e.g. a .vtt): the media type whose track
+         field (config['media_track_file_fields']) the file is uploaded to, instead of
+         the media type's main file field.
      Returns
      -------
      int|bool|None
@@ -5362,9 +5367,22 @@ def create_file(
             return False
         file_path = os.path.join(config["input_dir"], filename)
 
-    media_type = set_media_type(config, file_path, file_fieldname, node_csv_row)
+    if track_media_type is not None:
+        media_type = track_media_type
+    else:
+        media_type = set_media_type(config, file_path, file_fieldname, node_csv_row)
 
-    if media_type in config["media_type_file_fields"]:
+    if track_media_type is not None:
+        if media_type in config["media_track_file_fields"]:
+            media_file_field = config["media_track_file_fields"][media_type]
+        else:
+            logging.error(
+                'Track file not created for CSV row "%s": media type "%s" has no track field in "media_track_file_fields".',
+                node_csv_row[config["id_field"]],
+                media_type,
+            )
+            return False
+    elif media_type in config["media_type_file_fields"]:
         media_file_field = config["media_type_file_fields"][media_type]
     else:
         logging.error(
