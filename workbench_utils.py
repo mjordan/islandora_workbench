@@ -2142,7 +2142,7 @@ def check_input(config: dict, args: Namespace) -> None:
     check_csv_file_exists(config, "node_fields")
 
     # Check column headers in CSV file. Does not apply to add_media or update_media/update_media_by_node tasks (handled just below).
-    csv_data = get_csv_data(config)
+    csv_data = get_csv_data(config, report_filtered_rows=True)
     if config["csv_headers"] == "labels" and config["task"] in [
         "create",
         "update",
@@ -6273,8 +6273,22 @@ def get_preprocessed_input_csv_file_path(config: dict) -> str:
     )
 
 
+def _report_filtered_csv_row(record_number: int, ending_line: int) -> None:
+    message = (
+        f"Skipping input CSV data record {record_number} "
+        f"(ending at line {ending_line}) due to csv_row_filters."
+    )
+    logging.info(message)
+    print(message)
+
+
 def get_csv_data(
-    config: dict, csv_file_target: str = "node_fields", file_path: str = None
+    config: dict,
+    csv_file_target: str = "node_fields",
+    file_path: str = None,
+    *,
+    report_filtered_rows: bool = False,
+    report_filtered_rows_if_empty: bool = False,
 ) -> DictReader:
     """Read the input CSV data and prepare it for use in all tasks that use an input CSV file.
 
@@ -6293,6 +6307,11 @@ def get_csv_data(
             Either 'node_fields' or 'taxonomy_fields'.
         file_path: string
             The path to the file to check (applies only to vocabulary CSVs).
+        report_filtered_rows: bool
+            Report rows skipped by csv_row_filters on this pass. Enable this on
+            the main read so repeated reads for counts or validation stay quiet.
+        report_filtered_rows_if_empty: bool
+            Report skipped rows on a counting pass only if it produces no records.
         Returns
         -------
         preprocessed_csv_reader
@@ -6452,6 +6471,7 @@ def get_csv_data(
         csv_writer.writeheader()
         row_num = 0
         unique_identifiers = []
+        deferred_filter_reports = [] if report_filtered_rows_if_empty else None
 
         # Prepare any "csv_row_filters", which we apply to each row, below.
         if "csv_row_filters" in config and len(config["csv_row_filters"]) > 0:
@@ -6578,11 +6598,8 @@ def get_csv_data(
                                     filter_out_this_csv_row = True
                                 else:
                                     break
-                if filter_out_this_csv_row is True:
-                    continue
-
                 # If the field/value combo is not in the 'is' list, skip this row.
-                if len(row_filters_is) > 0:
+                if not filter_out_this_csv_row and len(row_filters_is) > 0:
                     for filter_field, filter_values in row_filters_is.items():
                         if len(filter_values) > 0 and filter_field in row:
                             # Split out multiple field values to test each one.
@@ -6596,6 +6613,14 @@ def get_csv_data(
                                 else:
                                     break
                 if filter_out_this_csv_row is True:
+                    if report_filtered_rows or deferred_filter_reports is not None:
+                        # The underlying reader tracks physical lines even when
+                        # DictReader skips blank lines or reads a multiline field.
+                        location = (csv_start_row + row_num, csv_reader.reader.line_num)
+                        if report_filtered_rows:
+                            _report_filtered_csv_row(*location)
+                        else:
+                            deferred_filter_reports.append(location)
                     continue
 
             # Remove columns specified in config['ignore_csv_columns'].
@@ -6660,6 +6685,8 @@ def get_csv_data(
 
                     row = clean_csv_values(config, row)
                     csv_writer.writerow(row)
+                    # A nonempty batch will report from the main task's read.
+                    deferred_filter_reports = None
                 except ValueError:
                     # Note: this message is also generated in check_input().
                     message = (
@@ -6681,6 +6708,10 @@ def get_csv_data(
                     sys.exit(message)
             else:
                 commented_out_input_csv_rows_present = True
+
+        if deferred_filter_reports:
+            for location in deferred_filter_reports:
+                _report_filtered_csv_row(*location)
 
         repeats = set(
             ([x for x in unique_identifiers if unique_identifiers.count(x) > 1])

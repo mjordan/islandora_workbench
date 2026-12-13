@@ -2,7 +2,9 @@
 
 import argparse
 import contextlib
+import csv
 import io
+import runpy
 import sys
 import os
 from datetime import timedelta
@@ -2484,6 +2486,252 @@ class TestViewExporterProcessViewPages(unittest.TestCase):
         self.assertEqual(writer.writerow.call_count, 3)
         for call in log_progress.call_args_list:
             self.assertNotEqual(call.kwargs.get("level"), logging.WARNING)
+
+
+class TestReportCsvRowFilters(unittest.TestCase):
+    csv_text = (
+        "record_code,bucket,status,note\n"
+        "outside-window,outside,deny,skip-before-slice\n"
+        "\n"
+        'filtered-one,outside,deny,"synthetic skipped title\nfirst note continuation"\n'
+        "filtered-two,outside,ok,synthetic private label\n"
+        'retained-one,allowed,ok,"title, with comma"\n'
+        "retained-two,wrong|allowed,deny|ok,existing multivalue behavior\n"
+        'retained-three,review,ok,"line one\nline two"\n'
+        "outside-window-end,outside,deny,skip-after-slice\n"
+    )
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "source.csv"
+        path.write_text(self.csv_text, encoding="utf-8")
+        self.config = {
+            "task": "create",
+            "input_csv": "source.csv",
+            "input_dir": temp.name,
+            "temp_dir": temp.name,
+            "delimiter": ",",
+            "subdelimiter": "|",
+            "id_field": "record_code",
+            "csv_headers": "names",
+            "ignore_csv_columns": [],
+            "csv_start_row": 2,
+            "csv_stop_row": 6,
+            "clean_csv_values_skip": [],
+            "csv_row_filters": [
+                "status:isnot:deny",
+                "bucket:is:allowed",
+                "bucket:is:review",
+            ],
+        }
+        self.expected_rows = [
+            {
+                "record_code": "retained-one",
+                "bucket": "allowed",
+                "status": "ok",
+                "note": "title, with comma",
+            },
+            {
+                "record_code": "retained-two",
+                "bucket": "wrong|allowed",
+                "status": "deny|ok",
+                "note": "existing multivalue behavior",
+            },
+            {
+                "record_code": "retained-three",
+                "bucket": "review",
+                "status": "ok",
+                "note": "line one\nline two",
+            },
+        ]
+
+    def test_reports_each_filtered_record_by_input_position(self):
+        output = io.StringIO()
+        with (
+            self.assertLogs(level=logging.INFO) as log,
+            contextlib.redirect_stdout(output),
+        ):
+            rows = list(
+                workbench_utils.get_csv_data(self.config, report_filtered_rows=True)
+            )
+        self.assertEqual(rows, self.expected_rows)
+        messages = [
+            "Skipping input CSV data record 2 (ending at line 5) due to csv_row_filters.",
+            "Skipping input CSV data record 3 (ending at line 6) due to csv_row_filters.",
+        ]
+        self.assertEqual([record.getMessage() for record in log.records], messages)
+        self.assertEqual(output.getvalue().splitlines(), messages)
+
+    def test_default_read_filters_without_reporting(self):
+        output = io.StringIO()
+        with self.assertNoLogs(level=logging.INFO), contextlib.redirect_stdout(output):
+            rows = list(workbench_utils.get_csv_data(self.config))
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(rows, self.expected_rows)
+
+    def test_reporting_is_silent_without_filters(self):
+        del self.config["csv_row_filters"]
+        output = io.StringIO()
+        with self.assertNoLogs(level=logging.INFO), contextlib.redirect_stdout(output):
+            rows = list(
+                workbench_utils.get_csv_data(self.config, report_filtered_rows=True)
+            )
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(
+            [row["record_code"] for row in rows],
+            [
+                "filtered-one",
+                "filtered-two",
+                "retained-one",
+                "retained-two",
+                "retained-three",
+            ],
+        )
+
+
+class TestReportCsvRowFiltersCli(unittest.TestCase):
+    header = "node_id,bucket,status,note\n"
+    skipped = (
+        '101,outside,deny,"fictional metadata\ncontinued"\n'
+        "\n"
+        "102,outside,ok,fictional private value\n"
+    )
+    messages = [
+        "Skipping input CSV data record 1 (ending at line 3) due to csv_row_filters.",
+        "Skipping input CSV data record 2 (ending at line 5) due to csv_row_filters.",
+    ]
+    empty_message = 'WARNING: Input CSV "source.csv" contains 0 data rows, exiting.'
+
+    def run_workbench(self, rows):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "source.csv").write_text(self.header + rows, encoding="utf-8")
+            log_path = directory / "workbench.log"
+            config = {
+                "task": "run_scripts",
+                "check": False,
+                "input_csv": "source.csv",
+                "input_dir": temp,
+                "temp_dir": temp,
+                "delimiter": ",",
+                "subdelimiter": "|",
+                "id_field": "node_id",
+                "csv_headers": "names",
+                "ignore_csv_columns": [],
+                "csv_start_row": 0,
+                "csv_stop_row": None,
+                "clean_csv_values_skip": [],
+                "csv_row_filters": ["status:isnot:deny", "bucket:is:allow"],
+                "remove_password_from_config_file": False,
+                "remind_user_to_run_check": False,
+                "secondary_tasks": None,
+                "log_file_path": str(log_path),
+                "log_file_name_and_line_number": False,
+                "log_file_mode": "w",
+                "input_data_zip_archives": [],
+                "enable_http_cache": False,
+                "progress_bar": True,
+                "run_scripts_entity_type": "node",
+                "run_scripts_threads": 1,
+                "run_scripts": [],
+                "completion_message": None,
+            }
+
+            root = logging.getLogger()
+            handlers = root.handlers[:]
+            level = root.level
+            console = io.StringIO()
+            exit_message = None
+            try:
+                with (
+                    contextlib.ExitStack() as files,
+                    mock.patch(
+                        "workbench_utils.open",
+                        side_effect=lambda *args, **kwargs: files.enter_context(
+                            open(*args, **kwargs)
+                        ),
+                        create=True,
+                    ),
+                    mock.patch.object(
+                        sys, "argv", ["workbench", "--config", "fictional.yml"]
+                    ),
+                    mock.patch(
+                        "WorkbenchConfig.WorkbenchConfig",
+                        return_value=mock.Mock(
+                            get_config=mock.Mock(return_value=config)
+                        ),
+                    ),
+                    mock.patch("workbench_utils.ping_islandora"),
+                    mock.patch("workbench_utils.check_integration_module_version"),
+                    mock.patch("workbench_utils.check_drupal_core_version"),
+                    mock.patch(
+                        "workbench_utils.get_csv_data",
+                        wraps=workbench_utils.get_csv_data,
+                    ) as read_csv,
+                    mock.patch.object(
+                        workbench_utils, "InitBar", wraps=workbench_utils.InitBar
+                    ) as progress,
+                    contextlib.redirect_stdout(console),
+                ):
+                    try:
+                        runpy.run_path(
+                            str(Path(__file__).resolve().parent.parent / "workbench"),
+                            run_name="__main__",
+                        )
+                    except SystemExit as error:
+                        exit_message = error.code
+            finally:
+                for handler in root.handlers[:]:
+                    root.removeHandler(handler)
+                    if handler not in handlers:
+                        handler.close()
+                for handler in handlers:
+                    root.addHandler(handler)
+                root.setLevel(level)
+
+            notices = [
+                line
+                for line in console.getvalue().splitlines()
+                if line.startswith("Skipping input CSV data record ")
+            ]
+            captured_log = log_path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "fictional private value", console.getvalue() + captured_log
+            )
+            self.assertNotIn("fictional metadata", console.getvalue() + captured_log)
+            logged_notices = [
+                line.split(" - INFO - ", 1)[1]
+                for line in captured_log.splitlines()
+                if " - INFO - Skipping input CSV data record " in line
+            ]
+            with (directory / "source.csv.preprocessed").open(
+                encoding="utf-8", newline=""
+            ) as prepared:
+                retained = [row["node_id"] for row in csv.DictReader(prepared)]
+            return (
+                exit_message,
+                notices,
+                logged_notices,
+                retained,
+                read_csv.call_count,
+                progress.call_count,
+            )
+
+    def test_all_filtered_reports_once_before_the_existing_early_exit(self):
+        self.assertEqual(
+            self.run_workbench(self.skipped),
+            (self.empty_message, self.messages, self.messages, [], 1, 0),
+        )
+
+    def test_mixed_rows_have_one_report_across_count_progress_and_task_reads(self):
+        self.assertEqual(
+            self.run_workbench(self.skipped + "103,allow,ok,retained\n"),
+            (None, self.messages, self.messages, ["103"], 3, 1),
+        )
+
+    def test_header_only_exits_without_notices(self):
+        self.assertEqual(self.run_workbench(""), (self.empty_message, [], [], [], 1, 0))
 
 
 class TestCheckInputMediaTypeCheck(unittest.TestCase):
