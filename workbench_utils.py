@@ -2142,7 +2142,7 @@ def check_input(config: dict, args: Namespace) -> None:
     check_csv_file_exists(config, "node_fields")
 
     # Check column headers in CSV file. Does not apply to add_media or update_media/update_media_by_node tasks (handled just below).
-    csv_data = get_csv_data(config)
+    csv_data = get_csv_data(config, report_filtered_rows=True)
     if config["csv_headers"] == "labels" and config["task"] in [
         "create",
         "update",
@@ -6274,7 +6274,11 @@ def get_preprocessed_input_csv_file_path(config: dict) -> str:
 
 
 def get_csv_data(
-    config: dict, csv_file_target: str = "node_fields", file_path: str = None
+    config: dict,
+    csv_file_target: str = "node_fields",
+    file_path: str = None,
+    *,
+    report_filtered_rows: bool = False,
 ) -> DictReader:
     """Read the input CSV data and prepare it for use in all tasks that use an input CSV file.
 
@@ -6293,6 +6297,9 @@ def get_csv_data(
             Either 'node_fields' or 'taxonomy_fields'.
         file_path: string
             The path to the file to check (applies only to vocabulary CSVs).
+        report_filtered_rows: bool
+            Report rows skipped by csv_row_filters on this pass. Enable this on
+            the main read so repeated reads for counts or validation stay quiet.
         Returns
         -------
         preprocessed_csv_reader
@@ -6578,11 +6585,8 @@ def get_csv_data(
                                     filter_out_this_csv_row = True
                                 else:
                                     break
-                if filter_out_this_csv_row is True:
-                    continue
-
                 # If the field/value combo is not in the 'is' list, skip this row.
-                if len(row_filters_is) > 0:
+                if not filter_out_this_csv_row and len(row_filters_is) > 0:
                     for filter_field, filter_values in row_filters_is.items():
                         if len(filter_values) > 0 and filter_field in row:
                             # Split out multiple field values to test each one.
@@ -6596,6 +6600,16 @@ def get_csv_data(
                                 else:
                                     break
                 if filter_out_this_csv_row is True:
+                    if report_filtered_rows:
+                        # The underlying reader tracks physical lines even when
+                        # DictReader skips blank lines or reads a multiline field.
+                        message = (
+                            f"Skipping input CSV data record {csv_start_row + row_num} "
+                            f"(ending at line {csv_reader.reader.line_num}) "
+                            "due to csv_row_filters."
+                        )
+                        logging.info(message)
+                        print(message)
                     continue
 
             # Remove columns specified in config['ignore_csv_columns'].

@@ -2486,6 +2486,108 @@ class TestViewExporterProcessViewPages(unittest.TestCase):
             self.assertNotEqual(call.kwargs.get("level"), logging.WARNING)
 
 
+class TestReportCsvRowFilters(unittest.TestCase):
+    csv_text = (
+        "record_code,bucket,status,note\n"
+        "outside-window,outside,deny,skip-before-slice\n"
+        "\n"
+        'filtered-one,outside,deny,"synthetic skipped title\nfirst note continuation"\n'
+        "filtered-two,outside,ok,synthetic private label\n"
+        'retained-one,allowed,ok,"title, with comma"\n'
+        "retained-two,wrong|allowed,deny|ok,existing multivalue behavior\n"
+        'retained-three,review,ok,"line one\nline two"\n'
+        "outside-window-end,outside,deny,skip-after-slice\n"
+    )
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "source.csv"
+        path.write_text(self.csv_text, encoding="utf-8")
+        self.config = {
+            "task": "create",
+            "input_csv": "source.csv",
+            "input_dir": temp.name,
+            "temp_dir": temp.name,
+            "delimiter": ",",
+            "subdelimiter": "|",
+            "id_field": "record_code",
+            "csv_headers": "names",
+            "ignore_csv_columns": [],
+            "csv_start_row": 2,
+            "csv_stop_row": 6,
+            "clean_csv_values_skip": [],
+            "csv_row_filters": [
+                "status:isnot:deny",
+                "bucket:is:allowed",
+                "bucket:is:review",
+            ],
+        }
+        self.expected_rows = [
+            {
+                "record_code": "retained-one",
+                "bucket": "allowed",
+                "status": "ok",
+                "note": "title, with comma",
+            },
+            {
+                "record_code": "retained-two",
+                "bucket": "wrong|allowed",
+                "status": "deny|ok",
+                "note": "existing multivalue behavior",
+            },
+            {
+                "record_code": "retained-three",
+                "bucket": "review",
+                "status": "ok",
+                "note": "line one\nline two",
+            },
+        ]
+
+    def test_reports_each_filtered_record_by_input_position(self):
+        output = io.StringIO()
+        with (
+            self.assertLogs(level=logging.INFO) as log,
+            contextlib.redirect_stdout(output),
+        ):
+            rows = list(
+                workbench_utils.get_csv_data(self.config, report_filtered_rows=True)
+            )
+        self.assertEqual(rows, self.expected_rows)
+        messages = [
+            "Skipping input CSV data record 2 (ending at line 5) due to csv_row_filters.",
+            "Skipping input CSV data record 3 (ending at line 6) due to csv_row_filters.",
+        ]
+        self.assertEqual([record.getMessage() for record in log.records], messages)
+        self.assertEqual(output.getvalue().splitlines(), messages)
+
+    def test_default_read_filters_without_reporting(self):
+        output = io.StringIO()
+        with self.assertNoLogs(level=logging.INFO), contextlib.redirect_stdout(output):
+            rows = list(workbench_utils.get_csv_data(self.config))
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(rows, self.expected_rows)
+
+    def test_reporting_is_silent_without_filters(self):
+        del self.config["csv_row_filters"]
+        output = io.StringIO()
+        with self.assertNoLogs(level=logging.INFO), contextlib.redirect_stdout(output):
+            rows = list(
+                workbench_utils.get_csv_data(self.config, report_filtered_rows=True)
+            )
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(
+            [row["record_code"] for row in rows],
+            [
+                "filtered-one",
+                "filtered-two",
+                "retained-one",
+                "retained-two",
+                "retained-three",
+            ],
+        )
+
+
 class TestCheckInputMediaTypeCheck(unittest.TestCase):
     """check_input() verifies the media type of each row's 'file' value, so it
     must skip that check when the CSV has no 'file' column (#1147), as it skips
